@@ -1,0 +1,101 @@
+[project]
+name = "contract-guardian"
+version = "0.1.0"
+description = "Local-first contract change analysis with ML pipeline"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+
+dependencies = [
+    "pydantic-settings>=2.0",
+    "einops>=0.7",
+    "spacy>=3.7",
+    "de_core_news_lg @ https://github.com/explosion/spacy-models/releases/download/de_core_news_lg-3.7.0/de_core_news_lg-3.7.0-py3-none-any.whl",
+    "de_dep_news_trf @ https://github.com/explosion/spacy-models/releases/download/de_dep_news_trf-3.7.0/de_dep_news_trf-3.7.0-py3-none-any.whl",
+    "gliner2",
+    "quantulum3>=0.9",
+    "sqlite-vec>=0.1",
+    "fastapi>=0.109",
+    "uvicorn>=0.27",
+    "typer>=0.9",
+    "aiosqlite>=0.19",
+    "networkx>=3.0",
+    "openai>=1.0",
+    "unstructured",
+    "pymupdf",
+]
+
+[project.optional-dependencies]
+dev = [
+    "ruff>=0.1",
+    "mypy>=1.8",
+    "pytest>=8.0",
+    "pytest-asyncio>=0.23",
+    "pytest-cov>=4.1",
+    "pre-commit>=3.6",
+]
+llm = [
+    "bitsandbytes>=0.44",
+    "outlines>=0.1",
+]
+experimental = [
+    "gliclass>=0.1",
+]
+
+[project.scripts]
+guardian = "cg.cli.main:app"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.metadata]
+allow-direct-references = true
+
+[tool.hatch.build.targets.wheel]
+packages = ["cg"]
+
+[tool.hatch.build.targets.wheel.sources]
+"" = "cg"
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "W", "F", "I", "B", "C4", "UP", "ARG", "SIM"]
+ignore = ["E501", "B008"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["cg"]
+
+[tool.mypy]
+python_version = "3.10"
+strict = true
+warn_return_any = true
+warn_unused_ignores = true
+disallow_untyped_defs = true
+plugins = ["pydantic.mypy"]
+
+[[tool.mypy.overrides]]
+module = [
+    "spacy.*",
+    "gliner.*",
+    "gliclass.*",
+    "quantulum3.*",
+    "sqlite_vec.*",
+    "transformers.*",
+]
+ignore_missing_imports = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+markers = ["integration: marks tests as integration tests (require real models)"]
+
+[tool.coverage.run]
+source = ["."]
+branch = true
+
+[tool.coverage.report]
+fail_under = 100
+exclude_lines = ["pragma: no cover", "if TYPE_CHECKING:", "raise NotImplementedError"]

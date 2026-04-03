@@ -1,0 +1,468 @@
+#+TITLE: Contract Guardian
+#+AUTHOR: Contract Guardian Team
+#+OPTIONS: toc:3 num:t
+
+* Overview
+
+Contract Guardian is a local-first system for analyzing text changes in contracts
+using a multi-stage ML pipeline. It detects semantic changes, contradictions,
+quantity drifts, and entity modifications between document versions.
+
+** Key Features
+
+- *Local-First*: All processing happens locally, no cloud dependencies
+- *Multi-Model Pipeline*: Dense embeddings, sparse encodings, NLI, NER, and LLM
+- *GPU Accelerated*: Full CUDA support for embedding models
+- *LLM via Server*: Uses llama.cpp server for flexible model selection
+- *German Language Support*: Optimized for German legal/contract texts
+- *Privacy Focused*: Your contracts never leave your machine
+
+** Architecture
+
+#+begin_src
+┌─────────────────────────────────────────────────────────────────────┐
+│                         Contract Guardian                            │
+├─────────────────────────────────────────────────────────────────────┤
+│  Ingest Layer                                                        │
+│  ├── DoclingParser (PDF/DOCX → structured text)                     │
+│  ├── SentenceSplitter (document → sentences)                        │
+│  └── Hasher (content fingerprinting)                                │
+├─────────────────────────────────────────────────────────────────────┤
+│  Embedding Layer                                                     │
+│  ├── DenseEncoder (Jina v3, 1024-dim, task-specific)               │
+│  ├── SparseEncoder (SPLADE, keyword extraction)                    │
+│  └── ModelManager (GPU memory management)                           │
+├─────────────────────────────────────────────────────────────────────┤
+│  Analysis Layer                                                      │
+│  ├── Differ (sentence alignment via embeddings)                     │
+│  ├── NLIChecker (contradiction detection)                           │
+│  ├── EntityChecker (GLiNER NER)                                     │
+│  ├── QuantityChecker (numeric drift detection)                      │
+│  ├── GrammarChecker (syntactic analysis)                            │
+│  └── EvidenceCollector (aggregates all signals)                     │
+├─────────────────────────────────────────────────────────────────────┤
+│  Verdict Layer                                                       │
+│  ├── LLMCritic (via llama.cpp server API)                          │
+│  └── Prompts (German contract analysis prompts)                     │
+├─────────────────────────────────────────────────────────────────────┤
+│  Storage Layer                                                       │
+│  ├── Repository (SQLite + sqlite-vec)                               │
+│  └── VectorStore (hybrid dense/sparse search)                       │
+├─────────────────────────────────────────────────────────────────────┤
+│  Interface Layer                                                     │
+│  ├── CLI (Typer-based command line)                                 │
+│  ├── API (FastAPI REST endpoints)                                   │
+│  └── Graph (NetworkX knowledge graph)                               │
+└─────────────────────────────────────────────────────────────────────┘
+
+                              │
+                              ▼
+              ┌───────────────────────────────┐
+              │    llama.cpp Server (Router)   │
+              │    - Loads/unloads models      │
+              │    - OpenAI-compatible API     │
+              │    - GPU acceleration          │
+              └───────────────────────────────┘
+#+end_src
+
+* Installation
+
+** Prerequisites
+
+- Python 3.10+
+- CUDA 11.x or 12.x (for GPU acceleration)
+- llama.cpp server running (for LLM inference)
+
+** Basic Installation
+
+#+begin_src bash
+cd src/cg
+uv venv
+uv sync
+#+end_src
+
+** LLM Server Setup
+
+Contract Guardian uses an external llama.cpp server for LLM inference.
+This allows flexible model switching without restarting the application.
+
+Start the server (example with router):
+#+begin_src bash
+# Using llama-cpp-server-router
+docker run -p 8102:8080 --gpus all \
+  -v /path/to/models:/models \
+  llama-cpp-server-router
+#+end_src
+
+Or standalone llama.cpp server:
+#+begin_src bash
+./llama-server -m /path/to/model.gguf --port 8080 --n-gpu-layers -1
+#+end_src
+
+** Model Downloads
+
+Embedding models are automatically downloaded on first use. 
+Default cache directory: =~/Dokumente/AI/models=
+
+Override via environment variable:
+#+begin_src bash
+export GUARDIAN_MODEL_DIR=/path/to/models
+#+end_src
+
+Required models (auto-downloaded):
+| Model | Size | Purpose |
+|-------|------|---------|
+| jinaai/jina-embeddings-v3 | ~2GB | Dense embeddings |
+| opensearch-neural-sparse-encoding-multilingual-v1 | ~500MB | Sparse encodings |
+| MoritzLaurer/mDeBERTa-v3-base-xnli-multilingual-nli-2mil7 | ~900MB | NLI |
+| urchade/gliner_multi-v2.1 | ~500MB | Named entity recognition |
+| de_dep_news_trf | ~500MB | German spaCy transformer |
+
+LLM models (manual download, served via llama.cpp):
+| Model | Size | XNLI | PAWS-X | Recommendation |
+|-------|------|------|--------|----------------|
+| Gemma 3 4B FP16 | ~8GB | 87% | 64% | *Best overall* |
+| Gemma 12B IQ4 | ~6.5GB | 89% | 53% | Best for standard NLI |
+| Phi4 14B Q4KM | ~8GB | 72% | 67% | Best for adversarial |
+
+* Usage
+
+** Command Line Interface
+
+#+begin_src bash
+# Analyze two contract versions
+uv run guardian compare old_contract.pdf new_contract.pdf
+
+# With verbose output
+uv run guardian compare old.pdf new.pdf --verbose
+
+# Output as JSON
+uv run guardian compare old.pdf new.pdf --format json
+#+end_src
+
+** Python API
+
+#+begin_src python
+from cg.models import Settings
+from cg.embeddings import ModelManager, DenseEncoder
+from cg.analysis import EvidenceCollector
+from cg.verdict import LLMCritic
+
+# Initialize
+settings = Settings()
+manager = ModelManager(settings)
+
+# Collect evidence for a sentence pair
+collector = EvidenceCollector(manager)
+evidence = collector.collect(
+    text_old="Die Miete beträgt 1000 Euro monatlich.",
+    text_new="Die Miete beträgt 1200 Euro monatlich."
+)
+
+# Get LLM verdict (uses llama.cpp server)
+critic = LLMCritic(settings)
+verdict = critic.evaluate(evidence)
+print(f"{verdict.change_type}: {verdict.explanation}")
+print(f"Risk Score: {verdict.risk_score:.0%}")
+
+# Unload LLM from VRAM when done
+critic.close()
+#+end_src
+
+** REST API
+
+#+begin_src bash
+# Start server
+uv run uvicorn cg.api.routes:app --host 0.0.0.0 --port 8000
+
+# Compare documents
+curl -X POST http://localhost:8000/compare \
+  -F "old_file=@old_contract.pdf" \
+  -F "new_file=@new_contract.pdf"
+#+end_src
+
+* Configuration
+
+All settings can be configured via environment variables with =GUARDIAN_= prefix:
+
+#+begin_src bash
+# LLM Server settings
+export GUARDIAN_LLM__BASE_URL=http://localhost:8102
+export GUARDIAN_LLM__MODEL=gemma-3-4b-it.f16.gguf
+export GUARDIAN_LLM__TEMPERATURE=0.0
+export GUARDIAN_LLM__MAX_TOKENS=256
+
+# Hardware settings
+export GUARDIAN_HARDWARE__DEVICE=cuda          # cuda, cpu, mps, auto
+export GUARDIAN_HARDWARE__BATCH_SIZE=32        # Batch size for inference
+export GUARDIAN_HARDWARE__MAX_GPU_MEMORY_GB=8  # For model swapping
+
+# Paths
+export GUARDIAN_DB_PATH=./guardian.db          # SQLite database
+export GUARDIAN_MODEL_CACHE_DIR=~/.cache/guardian
+
+# Thresholds
+export GUARDIAN_THRESHOLDS__SENTENCE_MATCH_MIN=0.4
+export GUARDIAN_THRESHOLDS__NLI_CONTRADICTION=0.8
+export GUARDIAN_THRESHOLDS__QUANTITY_CHANGE_MIN=0.05
+#+end_src
+
+Or via Python:
+
+#+begin_src python
+from cg.models import Settings, HardwareConfig, LLMConfig
+
+settings = Settings(
+    hardware=HardwareConfig(
+        device="cuda",
+        batch_size=64
+    ),
+    llm=LLMConfig(
+        base_url="http://localhost:8102",
+        model="gemma-3-4b-it.f16.gguf"
+    )
+)
+#+end_src
+
+* Models Deep Dive
+
+** Jina v3 Dense Encoder
+
+Critical design: Jina v3 uses *task-specific vector spaces*. Different tasks
+produce embeddings in different spaces that should NOT be compared directly.
+
+| Task | Use Case | Vector Space |
+|------|----------|--------------|
+| =retrieval.passage= | Document storage/retrieval | Space A |
+| =text-matching= | Sentence similarity comparison | Space B |
+
+Contract Guardian uses:
+- =retrieval.passage= for storing sentences in vector database
+- =text-matching= for comparing old vs new sentences
+
+#+begin_src python
+# CORRECT: Same task for comparison
+emb_old = encoder.encode_for_matching(["old text"])
+emb_new = encoder.encode_for_matching(["new text"])
+similarity = cosine_similarity(emb_old, emb_new)  # Valid!
+
+# WRONG: Mixing tasks
+emb_stored = encoder.encode_for_storage(["text"])   # retrieval.passage
+emb_query = encoder.encode_for_matching(["text"])   # text-matching
+similarity = cosine_similarity(emb_stored, emb_query)  # Invalid!
+#+end_src
+
+** LLM via llama.cpp Server
+
+The LLM provides final human-readable verdicts. It runs via an external
+llama.cpp server using the OpenAI-compatible API.
+
+Architecture:
+- Contract Guardian connects to =http://localhost:8102= (configurable)
+- Server handles model loading/unloading and GPU management
+- Supports model switching without application restart
+
+Recommended models (benchmarked on XNLI + PAWS-X):
+| Model | VRAM | XNLI | PAWS-X | Notes |
+|-------|------|------|--------|-------|
+| Gemma 3 4B FP16 | ~8GB | 87% | 64% | Best overall balance |
+| Gemma 12B IQ4 | ~6.5GB | 89% | 53% | Highest NLI accuracy |
+| Phi4 14B Q4KM | ~8GB | 72% | 67% | Best on adversarial cases |
+
+Output format:
+#+begin_src json
+{
+  "change_type": "SEMANTIC",  // TRIVIAL, SEMANTIC, CONTENT, CRITICAL
+  "risk_score": 0.75,         // 0.0 to 1.0
+  "explanation": "Die Mieterhöhung von 1000€ auf 1200€ stellt eine wesentliche Vertragsänderung dar.",
+  "evidence_summary": "..."
+}
+#+end_src
+
+* Development
+
+** Running Tests
+
+#+begin_src bash
+# All tests
+uv run pytest
+
+# With coverage
+uv run pytest --cov=. --cov-report=term-missing
+
+# Only unit tests (fast, no models)
+uv run pytest -m "not integration"
+
+# Integration tests (require models)
+uv run pytest -m integration
+#+end_src
+
+** Linting
+
+#+begin_src bash
+# Check
+uv run ruff check .
+
+# Auto-fix
+uv run ruff check --fix .
+
+# Type checking
+uv run mypy .
+#+end_src
+
+** Diagnostic Script
+
+Evaluate model performance on NLI benchmarks:
+
+#+begin_src bash
+# Basic run
+uv run python scripts/diagnose_datasets.py --dataset xnli --limit 100
+
+# With LLM evaluation
+uv run python scripts/diagnose_datasets.py --dataset xnli --limit 50 --with-llm --llm-samples 10
+
+# Verbose output
+uv run python scripts/diagnose_datasets.py --dataset paws-x --limit 20 -v
+
+# Both datasets
+uv run python scripts/diagnose_datasets.py --dataset both --limit 100
+#+end_src
+
+* Project Structure
+
+#+begin_src
+cg/
+├── __init__.py
+├── __main__.py
+├── pyproject.toml
+├── models/                 # Pydantic data models
+│   ├── config.py          # Settings, thresholds, hardware config
+│   ├── document.py        # Document, Sentence, Chunk models
+│   └── evidence.py        # Evidence types, ChangeVerdict
+├── embeddings/            # Vector encoding
+│   ├── model_manager.py   # GPU memory management, model loading
+│   ├── dense_encoder.py   # Jina v3 embeddings
+│   └── sparse_encoder.py  # SPLADE sparse vectors
+├── ingest/                # Document processing
+│   ├── docling_parser.py  # PDF/DOCX parsing
+│   ├── sentence_splitter.py  # Text → sentences
+│   └── hasher.py          # Content fingerprinting
+├── analysis/              # Change detection
+│   ├── differ.py          # Sentence alignment
+│   ├── nli_checker.py     # Contradiction detection
+│   ├── entity_checker.py  # NER comparison
+│   ├── quantity_checker.py # Numeric drift
+│   ├── grammar_checker.py # Syntactic analysis
+│   └── evidence_collector.py  # Aggregation
+├── verdict/               # LLM evaluation
+│   ├── critic.py          # LLM inference
+│   └── prompts.py         # German prompts
+├── storage/               # Persistence
+│   ├── schema.py          # SQLite schema
+│   ├── repository.py      # CRUD operations
+│   └── vector_store.py    # Hybrid search
+├── graph/                 # Knowledge graph
+│   ├── builder.py         # Graph construction
+│   └── checker.py         # Consistency checks
+├── api/                   # REST API
+│   ├── routes.py          # FastAPI endpoints
+│   └── dependencies.py    # Dependency injection
+├── cli/                   # Command line
+│   └── main.py            # Typer app
+├── scripts/               # Utilities
+│   └── diagnose_datasets.py  # Benchmark evaluation
+└── tests/                 # Test suite
+    ├── conftest.py
+    ├── fixtures/          # Test data
+    └── test_*.py
+#+end_src
+
+* Troubleshooting
+
+** LLM server not responding
+
+*Symptom*: =Connection refused= or =HTTPConnectionPool= error
+
+*Cause*: llama.cpp server not running
+
+*Solution*:
+#+begin_src bash
+# Start the server (direct)
+./llama-server -m /path/to/model.gguf --port 8102 --n-gpu-layers -1
+
+# Or via router
+docker run -p 8102:8080 --gpus all -v /models:/models llama-router
+#+end_src
+
+Verify with:
+#+begin_src bash
+curl http://localhost:8102/v1/models
+# Should return JSON with available models
+#+end_src
+
+** LLM runs on CPU instead of GPU
+
+*Symptom*: Slow inference, =llama_kv_cache= logs show =dev = CPU=
+
+*Cause*: llama.cpp server started without GPU layers
+
+*Solution*: Ensure server started with =--n-gpu-layers -1= (all layers on GPU)
+
+** FlashAttention not installed
+
+*Symptom*: =AssertionError: FlashAttention is not installed=
+
+*Cause*: Jina v3 trying to use FlashAttention
+
+*Solution*: Already handled in code via =use_flash_attn=False= and =attn_implementation="eager"=.
+If still occurring, clear the HuggingFace cache:
+#+begin_src bash
+rm -rf ~/.cache/huggingface/modules/transformers_modules/jinaai/
+#+end_src
+
+** BFloat16 numpy conversion error
+
+*Symptom*: =TypeError: Got unsupported ScalarType BFloat16=
+
+*Cause*: Jina v3 on CUDA uses BFloat16 which can't convert directly to numpy
+
+*Solution*: Already fixed in =dense_encoder.py=. Conversion uses:
+#+begin_src python
+embeddings.float().cpu().numpy()  # BFloat16 → Float32 → CPU → numpy
+#+end_src
+
+** Out of GPU memory
+
+*Symptom*: =CUDA out of memory=
+
+*Cause*: Multiple models loaded simultaneously
+
+*Solution*: The =ModelManager= handles memory automatically. If issues persist:
+#+begin_src bash
+export GUARDIAN_HARDWARE__MAX_GPU_MEMORY_GB=6  # Reduce limit
+#+end_src
+
+** Device mismatch errors
+
+*Symptom*: =Expected all tensors to be on the same device=
+
+*Cause*: Tokenizer outputs on CPU, model on CUDA
+
+*Solution*: Move inputs to device:
+#+begin_src python
+inputs = tokenizer(text, return_tensors="pt")
+inputs = {k: v.to(device) for k, v in inputs.items()}
+outputs = model(**inputs)
+#+end_src
+
+* License
+
+MIT License - see LICENSE file for details.
+
+* References
+
+- [[https://huggingface.co/jinaai/jina-embeddings-v3][Jina Embeddings v3]]
+- [[https://huggingface.co/MoritzLaurer/mDeBERTa-v3-base-xnli-multilingual-nli-2mil7][mDeBERTa NLI]]
+- [[https://github.com/urchade/GLiNER][GLiNER]]
+- [[https://github.com/ggerganov/llama.cpp][llama.cpp]]
+- [[https://github.com/DS4SD/docling][Docling]]

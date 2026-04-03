@@ -1,0 +1,23 @@
+# Neue Grammar: Erlaubt <think>...</think> VOR dem JSON (DeepSeek Style)
+root ::= thinking-block ws object
+
+# 1. Der Denk-Block (XML Style)
+# Wir definieren den Inhalt als "Alles außer '<'", um bei </think> zu stoppen.
+# Das ist eine Vereinfachung, reicht aber meistens.
+thinking-block ::= "<think>" ws thinking-content "</think>"
+thinking-content ::= ( [^<] | "<" [^/] )+ 
+
+# 2. Das JSON Objekt (Wie vorher)
+object ::= "{" ws field-reasoning "," ws field-change-type "," ws field-severity "}"
+
+# Fields (Beachte: field-reasoning wird jetzt zur Zusammenfassung des Denkprozesses)
+field-reasoning ::= "\"reasoning\"" ":" ws string
+field-change-type ::= "\"change_type\"" ":" ws change-type-val
+change-type-val ::= "\"trivial\"" | "\"paraphrase\"" | "\"modification\"" | "\"contradiction\""
+field-severity ::= "\"severity\"" ":" ws integer
+
+# Helper
+string ::= "\"" char* "\""
+char ::= [^"\\] | "\\" ["\\/bfnrtu] [0-9a-fA-F]*
+integer ::= "0" | [1-9] [0-9]*
+ws ::= [ \t\n]*

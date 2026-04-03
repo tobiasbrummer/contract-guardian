@@ -1,0 +1,62 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+*.egg
+*.egg-info/
+dist/
+build/
+
+# Virtual environments
+.venv*/
+venv/
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# Jupyter
+.ipynb_checkpoints/
+
+# Test / coverage
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Model files (large, auto-downloaded)
+*.bin
+*.safetensors
+*.gguf
+*.ckpt
+*.pt
+*.pth
+
+# Benchmark datasets in test fixtures (re-downloadable)
+cg/tests/fixtures/paws_x/
+cg/tests/fixtures/xnli/
+
+# PDFs
+*.pdf
+
+# Logs
+*.log
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Secrets
+.env
+.env.local
+*.key
+*.pem
+
+# Claude
+.claude/
+
+# Stanza / NLP model caches
+stanza_resources/

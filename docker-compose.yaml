@@ -1,0 +1,36 @@
+services:
+  cg:
+    image: ghcr.io/ggml-org/llama.cpp:server-cuda
+    # Falls das offizielle Vulkan Image hakt, muss man es oft selbst bauen.
+    # Alternativ "server-cuda" für Nvidia nutzen oder "server" für CPU.
+    container_name: contract-guardian
+    restart: unless-stopped
+    volumes:
+      - /home/t0bybr/Dokumente/AI/models:/models
+    environment:
+      - NVIDIA_VISIBLE_DEVICES=all
+      - NVIDIA_DRIVER_CAPABILITIES=compute,utility
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+    ports:
+      - 8103:8080
+    command: >
+      -c 4096
+      -ngl 99
+      -t 14
+      --n-cpu-moe 26
+      --timeout 600
+      --cont-batching
+      -fa on
+      -ctk q4_0
+      -ctv q4_0
+      -b 2048
+      --models-dir /models
+      -ub 2048
+      --jinja
+    tty: true

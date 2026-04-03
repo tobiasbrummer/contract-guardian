@@ -1,0 +1,1923 @@
+#+TITLE: Contract Guardian - Implementation Plan
+#+AUTHOR: Claude & Toby
+#+DATE: 2026-01-03
+#+STARTUP: indent overview
+#+PROPERTY: header-args :tangle no
+
+* META Entscheidungen aus Q&A-Session
+  :PROPERTIES:
+  :CUSTOM_ID: decisions
+  :END:
+
+| Aspekt            | Entscheidung                                          |
+|-------------------+-------------------------------------------------------|
+| Use Case          | Beides: Diff zweier Versionen + Query gegen Dokument  |
+| NLI Backend       | Lokales Modell (mDeBERTa-v3-base-xnli)                |
+| Storage           | SQLite + sqlite-vec                                   |
+| Engine Base       | Neu (Clean Slate mit Typisierung), V2 als Referenz    |
+| Model Management  | Batch-Processing, Explicit Model Swapping             |
+| LLM Backend       | llama-cpp-python (CUDA)                               |
+| Doc Ingest        | Docling + SmolDocling VLM (Layout/Tabellen)           |
+| Quantulum3        | Ja, als Check                                         |
+| Architecture      | Staged Pipeline                                       |
+| Output            | Pydantic Models + JSON                                |
+| NetworkX          | Spaeter, aber Datenstrukturen jetzt vorbereiten       |
+| Memory            | Explicit Model Swapping                               |
+| Testing           | pytest Unit (100%) + Integration mit PAWS-X/XNLI      |
+| Wort-Vektoren     | Alle Woerter im sqlite-vec Index (nicht nur Saetze)   |
+| Wort-Hashing      | Ja, fuer schnelle Aenderungserkennung                 |
+| Jina v3 Tasks     | retrieval.passage (Index) + text-matching (Diff)      |
+| Satz-Aggregation  | Dense=Mean, Sparse=Top-K Keywords                     |
+
+* PHASE0 Projekt-Setup
+  :PROPERTIES:
+  :CUSTOM_ID: phase0
+  :END:
+
+** TASK Verzeichnisstruktur anlegen
+   :PROPERTIES:
+   :EFFORT: tiny
+   :DEPENDENCIES: none
+   :END:
+
+#+BEGIN_SRC text
+src/
+  cg/
+    __init__.py
+    __main__.py
+    models/           # Pydantic Datenmodelle
+      __init__.py
+      document.py     # Document, Sentence, Token
+      evidence.py     # Evidence, Anomaly, Verdict
+      config.py       # Settings, ModelConfig
+    storage/          # SQLite + sqlite-vec
+      __init__.py
+      schema.py       # Tabellen-Definitionen
+      repository.py   # CRUD-Operationen
+      vector_store.py # sqlite-vec Wrapper
+    ingest/           # Dokument-Verarbeitung
+      __init__.py
+      docling_parser.py
+      sentence_splitter.py
+      hasher.py
+    embeddings/       # ML-Modelle
+      __init__.py
+      model_manager.py  # Lazy Loading, Swapping
+      dense_encoder.py  # Jina v3
+      sparse_encoder.py # Opensearch Sparse
+    analysis/         # Kern-Logik
+      __init__.py
+      differ.py       # LCS, Alignment
+      evidence_collector.py
+      nli_checker.py  # mDeBERTa
+      quantity_checker.py  # Quantulum3
+      entity_checker.py    # GLiNER
+      grammar_checker.py   # SpaCy
+    verdict/          # LLM-Reasoning
+      __init__.py
+      critic.py       # llama-cpp-python
+      prompts.py      # System-Prompts
+    api/              # FastAPI
+      __init__.py
+      routes.py
+      dependencies.py
+    cli/              # CLI
+      __init__.py
+      main.py
+tests/
+  unit/
+  integration/
+  fixtures/
+    paws_x/
+    xnli/
+#+END_SRC
+
+Akzeptanz: Alle Verzeichnisse existieren, =__init__.py= vorhanden.
+
+** TASK pyproject.toml erstellen
+   :PROPERTIES:
+   :EFFORT: tiny
+   :DEPENDENCIES: TASK Verzeichnisstruktur
+   :END:
+
+Dependencies:
+- Python 3.10+
+- pydantic >= 2.0
+- torch
+- transformers
+- spacy
+- docling
+- gliner
+- quantulum3
+- llama-cpp-python
+- sqlite-vec
+- fastapi
+- uvicorn
+- ruff
+- mypy
+- pytest
+- pytest-asyncio
+
+#+BEGIN_SRC toml
+[project]
+name = "contract-guardian"
+version = "0.1.0"
+requires-python = ">=3.10"
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+
+[tool.mypy]
+python_version = "3.10"
+strict = true
+#+END_SRC
+
+Akzeptanz: =pip install -e .= funktioniert, =ruff check= laeuft.
+
+** TASK Pre-commit Hooks einrichten
+   :PROPERTIES:
+   :EFFORT: tiny
+   :DEPENDENCIES: TASK pyproject.toml
+   :END:
+
+- ruff (lint + format)
+- mypy (type check)
+
+Akzeptanz: =pre-commit run --all-files= laeuft ohne Fehler.
+
+* PHASE1 Pydantic Datenmodelle
+  :PROPERTIES:
+  :CUSTOM_ID: phase1
+  :END:
+
+** TASK models/document.py
+   :PROPERTIES:
+   :EFFORT: small
+   :DEPENDENCIES: PHASE0
+   :END:
+
+#+BEGIN_SRC python
+from pydantic import BaseModel, Field
+from typing import Literal
+from enum import Enum
+import numpy as np
+from numpy.typing import NDArray
+
+class TokenInfo(BaseModel):
+    """Ein einzelnes Wort mit allen Metadaten."""
+    text: str
+    original_text: str  # Vor Cleaning
+    char_offset: tuple[int, int]
+
+    # Hash fuer schnelle Aenderungserkennung
+    content_hash: str = ""  # hash_word(text)
+
+    # Indizes
+    global_idx: int
+    sentence_idx: int
+    in_sentence_idx: int
+
+    # SpaCy Annotations (POS-Tagging + Dependency Parsing)
+    pos: str = ""        # Part-of-Speech: NOUN, VERB, ADJ, ADV, NUM, PROPN, etc.
+    dep: str = ""        # Dependency: nsubj, dobj, iobj, pobj, ROOT, etc.
+    lemma: str = ""      # Grundform (z.B. "gehen" fuer "ging")
+    head_idx: int = -1   # Index des syntaktischen Heads im Satz (fuer NetworkX)
+
+    # GLiNER Entity (fuer NetworkX vorbereitet)
+    ent_type: str = ""   # person, organization, date, money, duration, etc.
+    ent_text: str = ""   # Vollstaendiger Entity-Text (kann mehrere Tokens umfassen)
+
+    # Embeddings (als bytes serialisiert, nicht in JSON)
+    dense_vec: bytes = b""  # np.float32 -> bytes
+    sparse_weight: float = 0.0
+
+    class Config:
+        arbitrary_types_allowed = True
+
+    def get_dense_vec(self) -> NDArray[np.float32]:
+        """Deserialisiert Dense Vector."""
+        if not self.dense_vec:
+            raise ValueError("Dense vector not set")
+        return np.frombuffer(self.dense_vec, dtype=np.float32)
+
+
+class SentenceInfo(BaseModel):
+    """Ein Satz mit aggregierten Embeddings."""
+    idx: int
+    text: str
+    char_offset: tuple[int, int]
+    tokens: list[TokenInfo]
+
+    # Hash fuer Cache/Dedupe
+    content_hash: str = ""
+
+    # Aggregierte Embeddings
+    dense_vec: bytes = b""
+    sparse_keywords: list[str] = Field(default_factory=list)
+
+    # Entities im Satz (fuer NetworkX)
+    entities: list[dict] = Field(default_factory=list)
+    # Format: [{"text": "6 Wochen", "type": "duration", "start": 10, "end": 19}]
+
+
+class DocumentInfo(BaseModel):
+    """Ein vollstaendiges Dokument."""
+    id: str
+    source_path: str = ""
+    source_type: Literal["pdf", "docx", "text"] = "text"
+
+    full_text: str
+    sentences: list[SentenceInfo]
+
+    # Dokument-Level Metadaten
+    created_at: str = ""  # ISO timestamp
+    content_hash: str = ""  # Hash ueber alle Sentence-Hashes
+#+END_SRC
+
+Akzeptanz: Alle Modelle validieren, Serialisierung/Deserialisierung funktioniert.
+
+** TASK models/evidence.py
+   :PROPERTIES:
+   :EFFORT: small
+   :DEPENDENCIES: TASK models/document.py
+   :END:
+
+#+BEGIN_SRC python
+from pydantic import BaseModel, Field
+from enum import Enum
+from typing import Literal, Optional
+
+class ChangeType(str, Enum):
+    """Klassifikation einer Aenderung."""
+    TRIVIAL = "trivial"     # Tippfehler, Formatierung
+    SEMANTIC = "semantic"   # Umformulierung, gleicher Inhalt
+    CONTENT = "content"     # Inhaltliche Aenderung
+    CRITICAL = "critical"   # Gefaehrliche Aenderung
+
+class AnomalyType(str, Enum):
+    """Art der Anomalie."""
+    MISSING = "missing"     # Im neuen Dokument fehlt etwas
+    ADDED = "added"         # Neuer Inhalt hinzugefuegt
+    CHANGED = "changed"     # Inhalt geaendert
+    MOVED = "moved"         # Position geaendert
+
+class EvidenceItem(BaseModel):
+    """Ein einzelner Beweis fuer eine Aenderung."""
+    source: Literal["dense", "sparse", "nli", "entity", "quantity", "grammar"]
+    signal: str             # z.B. "contradiction", "entity_mismatch"
+    value: float            # Score/Confidence
+    details: str = ""       # Menschenlesbare Erklaerung
+
+class SentenceEvidence(BaseModel):
+    """Alle Beweise fuer eine Satz-Aenderung."""
+    # Matching
+    old_sentence_idx: int
+    new_sentence_idx: int
+    dense_score: float
+
+    # Diff
+    text_old: str
+    text_new: str
+
+    # Evidence Items
+    items: list[EvidenceItem] = Field(default_factory=list)
+
+    # Aggregierte Signale
+    has_contradiction: bool = False
+    has_entity_change: bool = False
+    has_quantity_change: bool = False
+    has_grammar_change: bool = False
+
+    # Details
+    changed_entities: list[str] = Field(default_factory=list)
+    changed_quantities: list[str] = Field(default_factory=list)
+
+class ChangeVerdict(BaseModel):
+    """LLM-Urteil ueber eine Aenderung."""
+    change_type: ChangeType
+    risk_score: float = Field(ge=0.0, le=1.0)
+    explanation: str
+
+    # Referenzen
+    evidence_summary: str = ""
+    sentence_idx_old: int = -1
+    sentence_idx_new: int = -1
+
+class AnalysisResult(BaseModel):
+    """Gesamtergebnis einer Analyse."""
+    # Metadaten
+    document_old_id: str
+    document_new_id: str
+    analyzed_at: str  # ISO timestamp
+
+    # Statistiken
+    total_sentences_old: int
+    total_sentences_new: int
+    matched_sentences: int
+
+    # Ergebnisse
+    sentence_matches: list[SentenceEvidence]
+    missing_sentences: list[int]  # Indizes aus altem Dokument
+    added_sentences: list[int]    # Indizes aus neuem Dokument
+
+    # Verdicts (LLM)
+    verdicts: list[ChangeVerdict] = Field(default_factory=list)
+
+    # Zusammenfassung
+    critical_count: int = 0
+    content_count: int = 0
+    semantic_count: int = 0
+    trivial_count: int = 0
+#+END_SRC
+
+Akzeptanz: Alle Enums und Modelle validieren.
+
+** TASK models/config.py
+   :PROPERTIES:
+   :EFFORT: small
+   :DEPENDENCIES: none
+   :END:
+
+#+BEGIN_SRC python
+from pydantic import BaseModel, Field
+from pydantic_settings import BaseSettings
+from typing import Literal, Optional
+from pathlib import Path
+
+class ModelPaths(BaseModel):
+    """Pfade zu den ML-Modellen."""
+    dense: str = "jinaai/jina-embeddings-v3"
+    sparse: str = "opensearch-project/opensearch-neural-sparse-encoding-multilingual-v1"
+    nli: str = "MoritzLaurer/mDeBERTa-v3-base-xnli-multilingual-nli-2mil7"
+    spacy: str = "de_dep_news_trf"
+    gliner: str = "urchade/gliner_multi_v2.1"
+    llm: str = ""  # Pfad zu GGUF-Datei
+
+class ThresholdConfig(BaseModel):
+    """Schwellwerte fuer Anomalie-Erkennung."""
+    sentence_match_min: float = 0.4   # Unter diesem Wert: Satz fehlt
+    sentence_match_good: float = 0.9  # Ueber diesem Wert: guter Match
+    nli_contradiction: float = 0.8    # NLI Contradiction Threshold
+    quantity_change_min: float = 0.05 # Relative Aenderung fuer Zahlen
+
+class HardwareConfig(BaseModel):
+    """Hardware-Konfiguration."""
+    device: Literal["cuda", "mps", "cpu", "auto"] = "auto"
+    max_gpu_memory_gb: float = 8.0    # Fuer Model Swapping
+    batch_size: int = 32              # Fuer Batch-Processing
+    n_gpu_layers: int = -1            # Fuer llama-cpp (-1 = alle)
+
+class Settings(BaseSettings):
+    """Haupt-Konfiguration."""
+    # Pfade
+    db_path: Path = Path("./data/guardian.db")
+    model_cache_dir: Path = Path("./models")
+
+    # Modelle
+    models: ModelPaths = Field(default_factory=ModelPaths)
+
+    # Schwellwerte
+    thresholds: ThresholdConfig = Field(default_factory=ThresholdConfig)
+
+    # Hardware
+    hardware: HardwareConfig = Field(default_factory=HardwareConfig)
+
+    # LLM
+    llm_base_url: Optional[str] = None  # Falls externer Server
+    llm_model_path: Optional[Path] = None  # Falls lokal
+
+    class Config:
+        env_prefix = "GUARDIAN_"
+        env_nested_delimiter = "__"
+#+END_SRC
+
+Akzeptanz: Settings laden aus Environment und Defaults.
+
+* PHASE2 Storage Layer
+  :PROPERTIES:
+  :CUSTOM_ID: phase2
+  :END:
+
+** TASK storage/schema.py
+   :PROPERTIES:
+   :EFFORT: small
+   :DEPENDENCIES: PHASE1
+   :END:
+
+SQLite Schema mit sqlite-vec fuer Vektor-Suche.
+
+#+BEGIN_SRC sql
+-- Dokumente
+CREATE TABLE IF NOT EXISTS documents (
+    id TEXT PRIMARY KEY,
+    source_path TEXT,
+    source_type TEXT,
+    content_hash TEXT UNIQUE,
+    full_text TEXT,
+    created_at TEXT,
+    metadata JSON
+);
+
+-- Saetze (mit Vektor-Index)
+CREATE TABLE IF NOT EXISTS sentences (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    doc_id TEXT REFERENCES documents(id),
+    idx INTEGER,
+    text TEXT,
+    content_hash TEXT,
+    char_start INTEGER,
+    char_end INTEGER,
+    dense_vec BLOB,  -- numpy bytes
+    sparse_keywords JSON,
+    entities JSON,
+    UNIQUE(doc_id, idx)
+);
+
+-- Vektor-Index fuer Saetze (sqlite-vec) - fuer schnelles Sentence-Matching
+CREATE VIRTUAL TABLE IF NOT EXISTS sentence_vectors USING vec0(
+    sentence_id INTEGER PRIMARY KEY,
+    embedding FLOAT[1024]  -- Jina v3 Dimension
+);
+
+-- Tokens/Woerter (KERN der detaillierten Analyse)
+CREATE TABLE IF NOT EXISTS tokens (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    sentence_id INTEGER REFERENCES sentences(id),
+    idx INTEGER,
+    text TEXT,
+    original_text TEXT,
+    content_hash TEXT,      -- Hash fuer schnelle Aenderungserkennung
+    char_start INTEGER,
+    char_end INTEGER,
+    -- SpaCy Annotations (POS + Dependency)
+    pos TEXT,               -- Part-of-Speech: NOUN, VERB, ADJ, etc.
+    dep TEXT,               -- Dependency: nsubj, dobj, ROOT, etc.
+    lemma TEXT,             -- Grundform
+    head_idx INTEGER,       -- Index des syntaktischen Heads im Satz
+    -- GLiNER Entity
+    ent_type TEXT,          -- person, organization, date, money, etc.
+    ent_text TEXT,          -- Vollstaendiger Entity-Text
+    -- Embeddings
+    sparse_weight REAL,
+    dense_vec BLOB,         -- Vektor als numpy bytes
+    UNIQUE(sentence_id, idx)
+);
+
+-- Vektor-Index fuer Woerter (sqlite-vec) - fuer Wort-Level Suche
+CREATE VIRTUAL TABLE IF NOT EXISTS token_vectors USING vec0(
+    token_id INTEGER PRIMARY KEY,
+    embedding FLOAT[1024]  -- Jina v3 Dimension
+);
+
+-- Analyse-Ergebnisse
+CREATE TABLE IF NOT EXISTS analyses (
+    id TEXT PRIMARY KEY,
+    doc_old_id TEXT REFERENCES documents(id),
+    doc_new_id TEXT REFERENCES documents(id),
+    analyzed_at TEXT,
+    result JSON
+);
+#+END_SRC
+
+Akzeptanz: Schema kann erstellt werden, sqlite-vec Extension laed.
+
+** TASK storage/repository.py
+   :PROPERTIES:
+   :EFFORT: medium
+   :DEPENDENCIES: TASK storage/schema.py
+   :END:
+
+#+BEGIN_SRC python
+class DocumentRepository:
+    """CRUD fuer Dokumente und Saetze."""
+
+    async def save_document(self, doc: DocumentInfo) -> str:
+        """Speichert Dokument mit allen Saetzen."""
+        ...
+
+    async def get_document(self, doc_id: str) -> Optional[DocumentInfo]:
+        """Laedt Dokument."""
+        ...
+
+    async def get_by_hash(self, content_hash: str) -> Optional[DocumentInfo]:
+        """Findet Dokument via Content-Hash (Cache-Hit)."""
+        ...
+
+    async def find_sentence_by_hash(
+        self,
+        content_hash: str
+    ) -> Optional[tuple[str, SentenceInfo]]:
+        """Findet Satz via Hash (Satz-Level Cache)."""
+        ...
+#+END_SRC
+
+Akzeptanz: Save/Load Round-Trip funktioniert, Hash-Lookup findet existierende Saetze.
+
+** TASK storage/vector_store.py
+   :PROPERTIES:
+   :EFFORT: medium
+   :DEPENDENCIES: TASK storage/schema.py
+   :END:
+
+#+BEGIN_SRC python
+class VectorStore:
+    """sqlite-vec Wrapper fuer Vektor-Suche auf Satz- und Wort-Ebene."""
+
+    # === Satz-Level (schnelles Matching) ===
+
+    async def add_sentence_vector(
+        self,
+        sentence_id: int,
+        vector: NDArray[np.float32]
+    ) -> None:
+        """Fuegt Satz-Vektor zum Index hinzu."""
+        ...
+
+    async def search_similar_sentences(
+        self,
+        query_vector: NDArray[np.float32],
+        limit: int = 10,
+        threshold: float = 0.4
+    ) -> list[tuple[int, float]]:
+        """Findet aehnliche Saetze. Returns: [(sentence_id, score), ...]"""
+        ...
+
+    # === Wort-Level (detaillierte Analyse) ===
+
+    async def add_token_vector(
+        self,
+        token_id: int,
+        vector: NDArray[np.float32]
+    ) -> None:
+        """Fuegt Wort-Vektor zum Index hinzu."""
+        ...
+
+    async def add_token_vectors_batch(
+        self,
+        token_vectors: list[tuple[int, NDArray[np.float32]]]
+    ) -> None:
+        """Batch-Insert fuer Effizienz."""
+        ...
+
+    async def search_similar_tokens(
+        self,
+        query_vector: NDArray[np.float32],
+        limit: int = 10,
+        threshold: float = 0.5
+    ) -> list[tuple[int, float]]:
+        """Findet aehnliche Woerter. Returns: [(token_id, score), ...]"""
+        ...
+
+    async def search_tokens_in_sentence(
+        self,
+        query_vector: NDArray[np.float32],
+        sentence_id: int,
+        limit: int = 5
+    ) -> list[tuple[int, float]]:
+        """Sucht Woerter nur in einem Satz (fuer Wort-Alignment)."""
+        ...
+
+    async def search_tokens_in_document(
+        self,
+        query_vector: NDArray[np.float32],
+        doc_id: str,
+        limit: int = 20
+    ) -> list[tuple[int, float]]:
+        """Sucht Woerter in einem Dokument (fuer Re-Alignment)."""
+        ...
+#+END_SRC
+
+Akzeptanz: Vektor-Insert und KNN-Suche funktionieren fuer Saetze UND Woerter.
+
+* PHASE3 Ingest Pipeline
+  :PROPERTIES:
+  :CUSTOM_ID: phase3
+  :END:
+
+** TASK ingest/docling_parser.py
+   :PROPERTIES:
+   :EFFORT: medium
+   :DEPENDENCIES: PHASE1
+   :END:
+
+#+BEGIN_SRC python
+from docling.document_converter import DocumentConverter
+from docling.datamodel.document import ConversionResult
+from docling.pipeline.standard_pdf_pipeline import StandardPdfPipeline
+from docling.datamodel.pipeline_options import PdfPipelineOptions
+
+class DoclingParser:
+    """Wrapper fuer Docling Dokumentenkonvertierung mit SmolDocling VLM."""
+
+    def __init__(self, config: Settings, use_vlm: bool = True):
+        # SmolDocling VLM fuer bessere Layout/Tabellen-Erkennung
+        pipeline_options = PdfPipelineOptions()
+        if use_vlm:
+            pipeline_options.do_ocr = True
+            pipeline_options.do_table_structure = True
+            # SmolDocling wird automatisch geladen wenn verfuegbar
+
+        self.converter = DocumentConverter(
+            pdf_pipeline_cls=StandardPdfPipeline,
+            pdf_pipeline_options=pipeline_options,
+        )
+
+    def parse(self, path: Path) -> str:
+        """Konvertiert PDF/Docx zu Plain Text."""
+        result: ConversionResult = self.converter.convert(str(path))
+        return result.document.export_to_markdown()
+
+    def parse_structured(self, path: Path) -> dict:
+        """Gibt strukturierte Daten zurueck (Tabellen, Ueberschriften)."""
+        result = self.converter.convert(str(path))
+        return {
+            "text": result.document.export_to_markdown(),
+            "tables": [t.export() for t in result.document.tables],
+            "headings": self._extract_headings(result),
+            "metadata": result.document.metadata,
+        }
+
+    def _extract_headings(self, result: ConversionResult) -> list[dict]:
+        """Extrahiert Ueberschriften mit Hierarchie."""
+        headings = []
+        for item in result.document.items:
+            if hasattr(item, 'level') and item.level:
+                headings.append({
+                    "level": item.level,
+                    "text": item.text,
+                    "page": getattr(item, 'page', None),
+                })
+        return headings
+#+END_SRC
+
+Akzeptanz: PDF und Docx werden korrekt zu Text konvertiert, Tabellen werden erkannt.
+
+** TASK ingest/sentence_splitter.py
+   :PROPERTIES:
+   :EFFORT: small
+   :DEPENDENCIES: PHASE1
+   :END:
+
+Nutzt SpaCy fuer linguistisch korrekte Satzgrenzen.
+
+HINWEIS: SpaCy wird an zwei Stellen genutzt:
+1. Hier: NUR fuer Satzgrenzen (schnell, nur senter-Pipe)
+2. In grammar_checker.py: VOLLSTAENDIGER Parse (POS, Dependency, Lemma)
+
+#+BEGIN_SRC python
+import spacy
+from spacy.language import Language
+
+class SentenceSplitter:
+    """Zerlegt Text in Saetze via SpaCy (nur Sentence Boundary Detection)."""
+
+    def __init__(self, model_name: str = "de_dep_news_trf"):
+        self.nlp: Language = spacy.load(model_name)
+        # NUR Sentence Boundary Detection - kein Full Parse hier!
+        # Full Parse (POS, Dep) passiert spaeter in grammar_checker.py
+        self.nlp.select_pipes(enable=["senter"])
+
+    def split(self, text: str) -> list[tuple[str, int, int]]:
+        """
+        Zerlegt Text in Saetze.
+        Returns: [(sentence_text, char_start, char_end), ...]
+        """
+        doc = self.nlp(text)
+        return [
+            (sent.text, sent.start_char, sent.end_char)
+            for sent in doc.sents
+        ]
+#+END_SRC
+
+Akzeptanz: Saetze werden korrekt erkannt, Offsets stimmen.
+
+** TASK ingest/hasher.py
+   :PROPERTIES:
+   :EFFORT: tiny
+   :DEPENDENCIES: none
+   :END:
+
+#+BEGIN_SRC python
+import hashlib
+import re
+
+def normalize_text(text: str) -> str:
+    """Normalisiert Text fuer stabiles Hashing."""
+    # Lowercase, Whitespace normalisieren
+    text = text.lower().strip()
+    text = re.sub(r'\s+', ' ', text)
+    return text
+
+def normalize_word(word: str) -> str:
+    """Normalisiert einzelnes Wort fuer stabiles Hashing."""
+    # Lowercase, Punctuation entfernen
+    word = word.lower().strip()
+    word = re.sub(r'[^\w]', '', word)
+    return word
+
+def hash_word(text: str) -> str:
+    """Erzeugt Hash fuer ein einzelnes Wort."""
+    normalized = normalize_word(text)
+    if not normalized:
+        return ""
+    return hashlib.sha256(normalized.encode()).hexdigest()[:12]
+
+def hash_sentence(text: str) -> str:
+    """Erzeugt Hash fuer einen Satz."""
+    normalized = normalize_text(text)
+    return hashlib.sha256(normalized.encode()).hexdigest()[:16]
+
+def hash_document(sentences: list[str]) -> str:
+    """Erzeugt Hash fuer ein Dokument (aus Satz-Hashes)."""
+    combined = "|".join(hash_sentence(s) for s in sentences)
+    return hashlib.sha256(combined.encode()).hexdigest()[:24]
+
+def words_changed(old_hashes: list[str], new_hashes: list[str]) -> tuple[set[int], set[int]]:
+    """
+    Schnelle Erkennung welche Woerter sich geaendert haben.
+
+    Returns:
+        (missing_indices, added_indices)
+        - missing: Indizes in old_hashes die in new nicht vorkommen
+        - added: Indizes in new_hashes die in old nicht vorkommen
+    """
+    old_set = set(old_hashes)
+    new_set = set(new_hashes)
+
+    missing = {i for i, h in enumerate(old_hashes) if h not in new_set}
+    added = {i for i, h in enumerate(new_hashes) if h not in old_set}
+
+    return missing, added
+#+END_SRC
+
+Akzeptanz: Gleiche Woerter/Saetze -> gleicher Hash. words_changed findet Unterschiede.
+
+* PHASE4 Embedding Engine
+  :PROPERTIES:
+  :CUSTOM_ID: phase4
+  :END:
+
+** TASK embeddings/model_manager.py
+   :PROPERTIES:
+   :EFFORT: medium
+   :DEPENDENCIES: PHASE1
+   :END:
+
+Zentrale Verwaltung fuer Model Loading/Swapping.
+
+#+BEGIN_SRC python
+from enum import Enum
+from typing import Optional, Any
+import torch
+import gc
+
+class ModelType(str, Enum):
+    DENSE = "dense"        # Jina v3
+    SPARSE = "sparse"      # Opensearch
+    NLI = "nli"            # mDeBERTa
+    SPACY = "spacy"        # de_dep_news_trf
+    GLINER = "gliner"      # GLiNER
+    LLM = "llm"            # llama-cpp
+
+class ModelManager:
+    """Verwaltet ML-Modelle mit Lazy Loading und Swapping."""
+
+    def __init__(self, config: Settings):
+        self.config = config
+        self._models: dict[ModelType, Any] = {}
+        self._device = self._detect_device()
+
+    def _detect_device(self) -> str:
+        if self.config.hardware.device != "auto":
+            return self.config.hardware.device
+        if torch.cuda.is_available():
+            return "cuda"
+        if torch.backends.mps.is_available():
+            return "mps"
+        return "cpu"
+
+    def load(self, model_type: ModelType) -> Any:
+        """Laedt Modell (mit Swapping falls noetig)."""
+        if model_type in self._models:
+            return self._models[model_type]
+
+        # Check Memory, evtl. anderes Modell entladen
+        self._ensure_memory_available(model_type)
+
+        # Modell laden
+        model = self._load_model(model_type)
+        self._models[model_type] = model
+        return model
+
+    def unload(self, model_type: ModelType) -> None:
+        """Entlaedt Modell explizit."""
+        if model_type in self._models:
+            del self._models[model_type]
+            gc.collect()
+            if self._device == "cuda":
+                torch.cuda.empty_cache()
+
+    def unload_all_except(self, keep: list[ModelType]) -> None:
+        """Entlaedt alle Modelle ausser den angegebenen."""
+        to_unload = [m for m in self._models if m not in keep]
+        for m in to_unload:
+            self.unload(m)
+
+    def _ensure_memory_available(self, needed: ModelType) -> None:
+        """Entlaedt Modelle falls GPU-Memory knapp."""
+        # Implementierung abhaengig von Hardware-Config
+        ...
+
+    def _load_model(self, model_type: ModelType) -> Any:
+        """Laedt ein spezifisches Modell."""
+        if model_type == ModelType.DENSE:
+            return self._load_dense()
+        elif model_type == ModelType.SPARSE:
+            return self._load_sparse()
+        # ... weitere
+
+    @property
+    def device(self) -> str:
+        return self._device
+#+END_SRC
+
+Akzeptanz: Modelle werden geladen/entladen, Memory wird freigegeben.
+
+** TASK embeddings/dense_encoder.py
+   :PROPERTIES:
+   :EFFORT: medium
+   :DEPENDENCIES: TASK embeddings/model_manager.py
+   :END:
+
+#+BEGIN_SRC python
+from transformers import AutoTokenizer, AutoModel
+import torch
+import torch.nn.functional as F
+import numpy as np
+from numpy.typing import NDArray
+from typing import Literal
+
+# Jina v3 Task Types
+JinaTask = Literal["retrieval.passage", "text-matching"]
+
+class DenseEncoder:
+    """
+    Jina v3 Dense Embeddings mit Sliding Window + SLERP.
+
+    WICHTIG: Jina v3 hat verschiedene Tasks mit unterschiedlichen Vektorraeumen!
+    - retrieval.passage: Fuer Storage/Index (breiterer Vektorraum)
+    - text-matching: Fuer Diff-Vergleiche (optimiert fuer Aehnlichkeit)
+
+    Problem V2: Alles mit gleichem Task -> Vektoren zu aehnlich.
+    Loesung: retrieval.passage fuer Index, text-matching fuer On-the-fly Vergleiche.
+    """
+
+    MAX_LENGTH = 8192
+    STRIDE = 7000
+
+    def __init__(self, manager: ModelManager):
+        self.manager = manager
+        self._tokenizer = None
+        self._model = None
+
+    def _ensure_loaded(self) -> None:
+        if self._model is None:
+            model_data = self.manager.load(ModelType.DENSE)
+            self._tokenizer = model_data["tokenizer"]
+            self._model = model_data["model"]
+
+    def encode_tokens_for_storage(
+        self,
+        text: str
+    ) -> list[tuple[str, int, int, NDArray[np.float32]]]:
+        """
+        Wort-Level Encoding fuer Storage/Index.
+        Task: retrieval.passage (breiterer Vektorraum).
+        Returns: [(word, start, end, vector), ...]
+        """
+        return self._encode_tokens(text, task="retrieval.passage")
+
+    def encode_tokens_for_matching(
+        self,
+        text: str
+    ) -> list[tuple[str, int, int, NDArray[np.float32]]]:
+        """
+        Wort-Level Encoding fuer On-the-fly Diff-Vergleiche.
+        Task: text-matching (optimiert fuer Aehnlichkeitsvergleich).
+        Returns: [(word, start, end, vector), ...]
+        """
+        return self._encode_tokens(text, task="text-matching")
+
+    def _encode_tokens(
+        self,
+        text: str,
+        task: JinaTask = "retrieval.passage"
+    ) -> list[tuple[str, int, int, NDArray[np.float32]]]:
+        """
+        Internes Wort-Level Encoding mit Sliding Window.
+        Task wird an Jina v3 uebergeben.
+        """
+        self._ensure_loaded()
+        # Jina v3 Task-Prefix
+        task_text = f"<|{task}|>{text}"
+        # Implementierung wie in engine.py, aber mit Typisierung
+        ...
+
+    def aggregate_to_sentence(
+        self,
+        token_vecs: list[NDArray[np.float32]]
+    ) -> NDArray[np.float32]:
+        """
+        Aggregiert Wort-Vektoren zu Satz-Vektor.
+        Methode: Normalisierter Mean (wie V2).
+        """
+        if not token_vecs:
+            raise ValueError("No tokens to aggregate")
+        stacked = np.stack(token_vecs)
+        mean_vec = np.mean(stacked, axis=0)
+        norm = np.linalg.norm(mean_vec)
+        if norm > 0:
+            mean_vec = mean_vec / norm
+        return mean_vec
+
+    @staticmethod
+    def slerp(
+        v0: torch.Tensor,
+        v1: torch.Tensor,
+        t: float = 0.5
+    ) -> torch.Tensor:
+        """Spherical Linear Interpolation fuer Window-Stitching."""
+        # Implementierung aus engine.py
+        ...
+#+END_SRC
+
+Akzeptanz:
+- retrieval.passage Vektoren fuer Index
+- text-matching Vektoren fuer Diff
+- Satz-Vektoren aggregiert aus Wort-Vektoren (Mean + Norm)
+
+** TASK embeddings/sparse_encoder.py
+   :PROPERTIES:
+   :EFFORT: medium
+   :DEPENDENCIES: TASK embeddings/model_manager.py
+   :END:
+
+#+BEGIN_SRC python
+class SparseEncoder:
+    """
+    Opensearch Sparse Encoder (SPLADE-Style).
+
+    Sparse Weights zeigen Keyword-Wichtigkeit an.
+    Hoher Weight = wichtiges Wort fuer Retrieval/Matching.
+    """
+
+    MAX_LENGTH = 512
+    STRIDE = 128
+
+    def __init__(self, manager: ModelManager):
+        self.manager = manager
+        self._tokenizer = None
+        self._model = None
+
+    def encode_tokens(
+        self,
+        text: str
+    ) -> list[tuple[str, int, int, float]]:
+        """
+        Wort-Level Sparse Weights.
+        Returns: [(word, start, end, weight), ...]
+        """
+        ...
+
+    def get_keywords(
+        self,
+        text: str,
+        top_k: int = 10,
+        min_weight: float = 1.0
+    ) -> list[tuple[str, float]]:
+        """Top-K Keywords mit Gewichten (gefiltert nach min_weight)."""
+        tokens = self.encode_tokens(text)
+        filtered = [(w, weight) for w, _, _, weight in tokens if weight >= min_weight]
+        sorted_kw = sorted(filtered, key=lambda x: x[1], reverse=True)
+        return sorted_kw[:top_k]
+
+    def aggregate_to_sentence(
+        self,
+        token_weights: list[tuple[str, float]],
+        top_k: int = 10
+    ) -> list[str]:
+        """
+        Aggregiert Wort-Weights zu Satz-Keywords.
+        Methode: Top-K nach max Weight (wie V2).
+        Returns: Liste der wichtigsten Keywords im Satz.
+        """
+        sorted_kw = sorted(token_weights, key=lambda x: x[1], reverse=True)
+        return [word for word, _ in sorted_kw[:top_k]]
+#+END_SRC
+
+Akzeptanz: Sparse Weights korrekt, Satz-Keywords als Top-K aggregiert.
+
+* PHASE5 Diff und Alignment
+  :PROPERTIES:
+  :CUSTOM_ID: phase5
+  :END:
+
+** TASK analysis/differ.py
+   :PROPERTIES:
+   :EFFORT: medium
+   :DEPENDENCIES: PHASE4
+   :END:
+
+#+BEGIN_SRC python
+from difflib import SequenceMatcher
+from typing import Literal
+
+class SentenceDiffer:
+    """Findet Satz-Mappings zwischen zwei Dokumenten."""
+
+    def __init__(
+        self,
+        vector_store: VectorStore,
+        dense_encoder: DenseEncoder,
+        threshold_match: float = 0.4,
+        threshold_good: float = 0.9,
+    ):
+        self.vector_store = vector_store
+        self.dense_encoder = dense_encoder
+        self.threshold_match = threshold_match
+        self.threshold_good = threshold_good
+
+    def diff_documents(
+        self,
+        doc_old: DocumentInfo,
+        doc_new: DocumentInfo
+    ) -> DiffResult:
+        """
+        Findet Unterschiede zwischen zwei Dokumenten.
+
+        1. LCS auf Satz-Hashes (exakte Matches)
+        2. Vektor-Suche fuer nicht-gematchte Saetze (Re-Alignment)
+        3. Wort-Level Diff fuer geaenderte Saetze
+        """
+        ...
+
+    def _lcs_by_hash(
+        self,
+        old_hashes: list[str],
+        new_hashes: list[str]
+    ) -> list[tuple[int, int]]:
+        """LCS-basiertes Matching via Satz-Hashes."""
+        ...
+
+    async def _rescue_unmatched(
+        self,
+        unmatched_old: list[int],
+        doc_new: DocumentInfo,
+    ) -> list[tuple[int, int, float]]:
+        """Re-Alignment via Vektor-Suche."""
+        ...
+
+    def _word_level_diff(
+        self,
+        sent_old: SentenceInfo,
+        sent_new: SentenceInfo
+    ) -> list[WordChange]:
+        """Wort-Level Diff fuer ein Satz-Paar."""
+        ...
+
+
+class DiffResult(BaseModel):
+    """Ergebnis des Diffings."""
+    matched: list[tuple[int, int, float]]  # (old_idx, new_idx, score)
+    missing: list[int]   # Indizes nur in old
+    added: list[int]     # Indizes nur in new
+
+class WordChange(BaseModel):
+    """Eine Wort-Level Aenderung."""
+    type: Literal["delete", "insert", "replace"]
+    old_word: str = ""
+    new_word: str = ""
+    position_old: int = -1
+    position_new: int = -1
+#+END_SRC
+
+Akzeptanz: LCS findet exakte Matches, Vektor-Suche findet aehnliche Saetze.
+
+* PHASE6 Evidence Collector
+  :PROPERTIES:
+  :CUSTOM_ID: phase6
+  :END:
+
+** TASK analysis/evidence_collector.py
+   :PROPERTIES:
+   :EFFORT: small
+   :DEPENDENCIES: PHASE5
+   :END:
+
+Orchestriert alle Checks.
+
+#+BEGIN_SRC python
+class EvidenceCollector:
+    """Sammelt alle Beweise fuer Aenderungen."""
+
+    def __init__(
+        self,
+        nli_checker: NLIChecker,
+        quantity_checker: QuantityChecker,
+        entity_checker: EntityChecker,
+        grammar_checker: GrammarChecker,
+    ):
+        self.nli = nli_checker
+        self.quantity = quantity_checker
+        self.entity = entity_checker
+        self.grammar = grammar_checker
+
+    def collect_evidence(
+        self,
+        sent_old: SentenceInfo,
+        sent_new: SentenceInfo,
+        dense_score: float,
+    ) -> SentenceEvidence:
+        """Fuehrt alle Checks aus und sammelt Ergebnisse."""
+        evidence = SentenceEvidence(
+            old_sentence_idx=sent_old.idx,
+            new_sentence_idx=sent_new.idx,
+            dense_score=dense_score,
+            text_old=sent_old.text,
+            text_new=sent_new.text,
+        )
+
+        # Alle Checks (koennen parallel laufen)
+        evidence.items.extend(self.nli.check(sent_old, sent_new))
+        evidence.items.extend(self.quantity.check(sent_old, sent_new))
+        evidence.items.extend(self.entity.check(sent_old, sent_new))
+        evidence.items.extend(self.grammar.check(sent_old, sent_new))
+
+        # Flags setzen
+        evidence.has_contradiction = any(
+            i.source == "nli" and i.signal == "contradiction"
+            for i in evidence.items
+        )
+        # ... weitere Flags
+
+        return evidence
+#+END_SRC
+
+Akzeptanz: Alle Checks werden ausgefuehrt, Evidence wird gesammelt.
+
+** TASK analysis/nli_checker.py
+   :PROPERTIES:
+   :EFFORT: medium
+   :DEPENDENCIES: TASK embeddings/model_manager.py
+   :END:
+
+#+BEGIN_SRC python
+from transformers import AutoTokenizer, AutoModelForSequenceClassification
+import torch
+
+class NLIChecker:
+    """mDeBERTa-basierte NLI-Pruefung (Entailment/Contradiction)."""
+
+    LABELS = ["entailment", "neutral", "contradiction"]
+
+    def __init__(self, manager: ModelManager, threshold: float = 0.8):
+        self.manager = manager
+        self.threshold = threshold
+        self._tokenizer = None
+        self._model = None
+
+    def _ensure_loaded(self) -> None:
+        if self._model is None:
+            data = self.manager.load(ModelType.NLI)
+            self._tokenizer = data["tokenizer"]
+            self._model = data["model"]
+
+    def check(
+        self,
+        sent_old: SentenceInfo,
+        sent_new: SentenceInfo
+    ) -> list[EvidenceItem]:
+        """Prueft auf logischen Widerspruch."""
+        self._ensure_loaded()
+
+        # Tokenize Premise (old) + Hypothesis (new)
+        inputs = self._tokenizer(
+            sent_old.text,
+            sent_new.text,
+            return_tensors="pt",
+            truncation=True,
+            max_length=512,
+        ).to(self.manager.device)
+
+        with torch.no_grad():
+            outputs = self._model(**inputs)
+            probs = torch.softmax(outputs.logits, dim=-1)[0]
+
+        results = []
+        contradiction_prob = probs[2].item()  # Index 2 = contradiction
+
+        if contradiction_prob > self.threshold:
+            results.append(EvidenceItem(
+                source="nli",
+                signal="contradiction",
+                value=contradiction_prob,
+                details=f"NLI Contradiction: {contradiction_prob:.2%}",
+            ))
+
+        return results
+
+    def batch_check(
+        self,
+        pairs: list[tuple[SentenceInfo, SentenceInfo]]
+    ) -> list[list[EvidenceItem]]:
+        """Batch-NLI fuer Effizienz."""
+        ...
+#+END_SRC
+
+Akzeptanz: Contradiction wird erkannt bei logischem Widerspruch.
+
+** TASK analysis/quantity_checker.py
+   :PROPERTIES:
+   :EFFORT: medium
+   :DEPENDENCIES: PHASE1
+   :END:
+
+#+BEGIN_SRC python
+from quantulum3 import parser as q3_parser
+from quantulum3.classes import Quantity
+from typing import Optional
+
+class QuantityChecker:
+    """Quantulum3-basierte Zahlen/Einheiten-Pruefung."""
+
+    def check(
+        self,
+        sent_old: SentenceInfo,
+        sent_new: SentenceInfo
+    ) -> list[EvidenceItem]:
+        """Vergleicht Zahlen/Einheiten zwischen Saetzen."""
+        old_quantities = self._extract(sent_old.text)
+        new_quantities = self._extract(sent_new.text)
+
+        results = []
+
+        # Matching via Position und Unit
+        for old_q in old_quantities:
+            best_match = self._find_match(old_q, new_quantities)
+            if best_match:
+                change = self._compare(old_q, best_match)
+                if change:
+                    results.append(change)
+            else:
+                # Quantity fehlt
+                results.append(EvidenceItem(
+                    source="quantity",
+                    signal="quantity_missing",
+                    value=1.0,
+                    details=f"Zahl fehlt: {old_q.surface}",
+                ))
+
+        # Neue Quantities
+        for new_q in new_quantities:
+            if not self._has_match(new_q, old_quantities):
+                results.append(EvidenceItem(
+                    source="quantity",
+                    signal="quantity_added",
+                    value=1.0,
+                    details=f"Neue Zahl: {new_q.surface}",
+                ))
+
+        return results
+
+    def _extract(self, text: str) -> list[Quantity]:
+        """Extrahiert Zahlen mit Einheiten."""
+        return q3_parser.parse(text)
+
+    def _compare(
+        self,
+        old: Quantity,
+        new: Quantity
+    ) -> Optional[EvidenceItem]:
+        """Vergleicht zwei Quantities."""
+        if old.unit != new.unit:
+            # Verschiedene Einheiten - versuche Konvertierung
+            try:
+                # Quantulum kann konvertieren
+                old_converted = old.unit.convert(old.value, new.unit)
+                if abs(old_converted - new.value) > 0.01:
+                    return EvidenceItem(
+                        source="quantity",
+                        signal="quantity_changed",
+                        value=1.0,
+                        details=f"Wert geaendert: {old.surface} -> {new.surface}",
+                    )
+            except:
+                return EvidenceItem(
+                    source="quantity",
+                    signal="unit_changed",
+                    value=0.8,
+                    details=f"Einheit geaendert: {old.surface} -> {new.surface}",
+                )
+        elif old.value != new.value:
+            rel_change = abs(new.value - old.value) / max(abs(old.value), 1e-6)
+            return EvidenceItem(
+                source="quantity",
+                signal="quantity_changed",
+                value=rel_change,
+                details=f"Wert geaendert: {old.value} -> {new.value}",
+            )
+        return None
+#+END_SRC
+
+Akzeptanz: "6 Wochen" vs "42 Tage" wird erkannt, Zahlenunterschiede werden gemeldet.
+
+** TASK analysis/entity_checker.py
+   :PROPERTIES:
+   :EFFORT: medium
+   :DEPENDENCIES: TASK embeddings/model_manager.py
+   :END:
+
+#+BEGIN_SRC python
+from gliner import GLiNER
+
+class EntityChecker:
+    """GLiNER-basierte Entity-Pruefung."""
+
+    LABELS = [
+        "person", "organization", "location",
+        "date", "time", "duration",
+        "money", "percentage", "number",
+    ]
+
+    def __init__(self, manager: ModelManager):
+        self.manager = manager
+        self._model = None
+
+    def check(
+        self,
+        sent_old: SentenceInfo,
+        sent_new: SentenceInfo
+    ) -> list[EvidenceItem]:
+        """Vergleicht Entities zwischen Saetzen."""
+        # Nutze vorberechnete Entities aus SentenceInfo
+        old_ents = {(e["text"], e["type"]) for e in sent_old.entities}
+        new_ents = {(e["text"], e["type"]) for e in sent_new.entities}
+
+        results = []
+
+        # Fehlende Entities
+        for text, etype in old_ents - new_ents:
+            # Pruefe ob aehnliche Entity existiert
+            similar = self._find_similar(text, etype, new_ents)
+            if similar:
+                results.append(EvidenceItem(
+                    source="entity",
+                    signal="entity_changed",
+                    value=0.9,
+                    details=f"Entity geaendert: {text} -> {similar}",
+                ))
+            else:
+                results.append(EvidenceItem(
+                    source="entity",
+                    signal="entity_missing",
+                    value=1.0,
+                    details=f"Entity fehlt: {text} ({etype})",
+                ))
+
+        # Neue Entities
+        for text, etype in new_ents - old_ents:
+            if not self._is_similar_to_any(text, etype, old_ents):
+                results.append(EvidenceItem(
+                    source="entity",
+                    signal="entity_added",
+                    value=0.8,
+                    details=f"Neue Entity: {text} ({etype})",
+                ))
+
+        return results
+
+    def extract_entities(self, text: str) -> list[dict]:
+        """Extrahiert Entities mit GLiNER."""
+        self._ensure_loaded()
+        predictions = self._model.predict_entities(text, self.LABELS)
+        return [
+            {
+                "text": p["text"],
+                "type": p["label"],
+                "start": p["start"],
+                "end": p["end"],
+            }
+            for p in predictions
+        ]
+#+END_SRC
+
+Akzeptanz: Personen, Orte, Daten werden erkannt und verglichen.
+
+** TASK analysis/grammar_checker.py
+   :PROPERTIES:
+   :EFFORT: medium
+   :DEPENDENCIES: PHASE1
+   :END:
+
+SpaCy VOLLSTAENDIGER Parse fuer:
+- POS-Tagging (Wortarten: NOUN, VERB, ADJ, ADV, NUM, PROPN, ...)
+- Dependency Parsing (Satzstruktur: nsubj, dobj, ROOT, ...)
+- Lemmatisierung (Grundformen)
+
+Diese Daten werden AUCH fuer die Token-Annotation genutzt (fuer NetworkX spaeter).
+
+#+BEGIN_SRC python
+import spacy
+from spacy.tokens import Doc
+
+class GrammarChecker:
+    """SpaCy-basierte Grammatik-Pruefung mit POS + Dependency Parsing."""
+
+    MODAL_VERBS = {"muessen", "koennen", "duerfen", "sollen", "wollen", "moegen"}
+    NEGATION_WORDS = {"nicht", "kein", "keine", "keiner", "keinem", "keinen", "nie", "niemals"}
+
+    def __init__(self, manager: ModelManager):
+        self.manager = manager
+        self._nlp = None
+
+    def check(
+        self,
+        sent_old: SentenceInfo,
+        sent_new: SentenceInfo
+    ) -> list[EvidenceItem]:
+        """Prueft grammatische Aenderungen."""
+        self._ensure_loaded()
+
+        doc_old = self._nlp(sent_old.text)
+        doc_new = self._nlp(sent_new.text)
+
+        results = []
+
+        # Modalverb-Aenderungen
+        old_modals = self._extract_modals(doc_old)
+        new_modals = self._extract_modals(doc_new)
+        if old_modals != new_modals:
+            results.append(EvidenceItem(
+                source="grammar",
+                signal="modal_changed",
+                value=0.9,
+                details=f"Modalverb: {old_modals} -> {new_modals}",
+            ))
+
+        # Negations-Aenderungen
+        old_neg = self._has_negation(doc_old)
+        new_neg = self._has_negation(doc_new)
+        if old_neg != new_neg:
+            change = "hinzugefuegt" if new_neg else "entfernt"
+            results.append(EvidenceItem(
+                source="grammar",
+                signal="negation_changed",
+                value=1.0,
+                details=f"Negation {change}",
+            ))
+
+        # Subjekt/Objekt Vertauschung
+        subj_obj_swap = self._detect_subj_obj_swap(doc_old, doc_new)
+        if subj_obj_swap:
+            results.append(EvidenceItem(
+                source="grammar",
+                signal="subj_obj_swap",
+                value=0.95,
+                details=subj_obj_swap,
+            ))
+
+        return results
+
+    def _extract_modals(self, doc: Doc) -> set[str]:
+        """Extrahiert Modalverben."""
+        return {
+            t.lemma_.lower()
+            for t in doc
+            if t.lemma_.lower() in self.MODAL_VERBS
+        }
+
+    def _has_negation(self, doc: Doc) -> bool:
+        """Prueft auf Negation."""
+        for t in doc:
+            if t.text.lower() in self.NEGATION_WORDS:
+                return True
+            if t.dep_ == "ng":  # SpaCy Negation-Tag
+                return True
+        return False
+
+    def _detect_subj_obj_swap(self, old: Doc, new: Doc) -> str:
+        """Erkennt Subjekt/Objekt Vertauschung."""
+        # Finde Haupt-Subjekt und -Objekt
+        old_subj = [t.text for t in old if "subj" in t.dep_]
+        old_obj = [t.text for t in old if "obj" in t.dep_]
+        new_subj = [t.text for t in new if "subj" in t.dep_]
+        new_obj = [t.text for t in new if "obj" in t.dep_]
+
+        # Pruefe ob vertauscht
+        for s in old_subj:
+            if s in new_obj and s not in new_subj:
+                return f"'{s}' war Subjekt, ist jetzt Objekt"
+        for o in old_obj:
+            if o in new_subj and o not in new_obj:
+                return f"'{o}' war Objekt, ist jetzt Subjekt"
+
+        return ""
+#+END_SRC
+
+Akzeptanz: Modalverben, Negationen, Subjekt/Objekt-Tausch werden erkannt.
+
+* PHASE7 LLM Verdict
+  :PROPERTIES:
+  :CUSTOM_ID: phase7
+  :END:
+
+** TASK verdict/critic.py
+   :PROPERTIES:
+   :EFFORT: medium
+   :DEPENDENCIES: PHASE6
+   :END:
+
+#+BEGIN_SRC python
+from llama_cpp import Llama
+from pydantic import BaseModel
+import json
+
+class CriticResult(BaseModel):
+    change_type: ChangeType
+    risk_score: float
+    explanation: str
+
+class LLMCritic:
+    """llama-cpp-python basierter Critic fuer finale Bewertung."""
+
+    def __init__(
+        self,
+        manager: ModelManager,
+        model_path: str,
+        n_ctx: int = 4096,
+        n_gpu_layers: int = -1,
+    ):
+        self.manager = manager
+        self.model_path = model_path
+        self.n_ctx = n_ctx
+        self.n_gpu_layers = n_gpu_layers
+        self._llm: Llama | None = None
+
+    def _ensure_loaded(self) -> None:
+        if self._llm is None:
+            # Unload andere Modelle fuer GPU Memory
+            self.manager.unload_all_except([ModelType.LLM])
+
+            self._llm = Llama(
+                model_path=self.model_path,
+                n_ctx=self.n_ctx,
+                n_gpu_layers=self.n_gpu_layers,
+                verbose=False,
+            )
+
+    def evaluate(
+        self,
+        evidence: SentenceEvidence,
+        context_before: str = "",
+        context_after: str = "",
+    ) -> ChangeVerdict:
+        """Bewertet eine Aenderung basierend auf Evidence."""
+        self._ensure_loaded()
+
+        prompt = self._build_prompt(evidence, context_before, context_after)
+
+        response = self._llm(
+            prompt,
+            max_tokens=256,
+            temperature=0.0,
+            stop=["}"],
+        )
+
+        result = self._parse_response(response["choices"][0]["text"])
+
+        return ChangeVerdict(
+            change_type=result.change_type,
+            risk_score=result.risk_score,
+            explanation=result.explanation,
+            evidence_summary=self._summarize_evidence(evidence),
+            sentence_idx_old=evidence.old_sentence_idx,
+            sentence_idx_new=evidence.new_sentence_idx,
+        )
+
+    def _build_prompt(
+        self,
+        evidence: SentenceEvidence,
+        context_before: str,
+        context_after: str,
+    ) -> str:
+        """Baut den LLM-Prompt."""
+        # System Prompt aus prompts.py
+        ...
+
+    def _parse_response(self, text: str) -> CriticResult:
+        """Parst LLM-Antwort zu strukturiertem Ergebnis."""
+        # JSON-Parsing mit Fallbacks
+        ...
+#+END_SRC
+
+Akzeptanz: LLM bewertet Aenderungen, Output ist strukturiert.
+
+** TASK verdict/prompts.py
+   :PROPERTIES:
+   :EFFORT: small
+   :DEPENDENCIES: none
+   :END:
+
+#+BEGIN_SRC python
+CRITIC_SYSTEM_PROMPT = """Du bist ein Experte fuer Vertragsanalyse.
+Bewerte die folgende Textaenderung basierend auf den bereitgestellten Beweisen.
+
+Klassifikation:
+- TRIVIAL: Tippfehler, Formatierung, keine inhaltliche Aenderung
+- SEMANTIC: Umformulierung, gleiche Bedeutung
+- CONTENT: Inhaltliche Aenderung (Zahlen, Fakten, Details)
+- CRITICAL: Gefaehrliche Aenderung (Negation, Haftung, Fristen, Rechte)
+
+Risiko-Score:
+- 0.0-0.2: Keine Auswirkung
+- 0.3-0.5: Geringe Auswirkung
+- 0.6-0.8: Bedeutende Aenderung
+- 0.9-1.0: Kritische Aenderung
+
+Antworte im JSON-Format:
+{
+  "change_type": "TRIVIAL|SEMANTIC|CONTENT|CRITICAL",
+  "risk_score": 0.0-1.0,
+  "explanation": "Kurze Begruendung"
+}
+"""
+
+def build_verdict_prompt(
+    evidence: SentenceEvidence,
+    context_before: str = "",
+    context_after: str = "",
+) -> str:
+    """Baut den Prompt fuer eine Verdict-Anfrage."""
+    parts = [CRITIC_SYSTEM_PROMPT, ""]
+
+    if context_before:
+        parts.append(f"Kontext davor: {context_before}")
+
+    parts.append(f"ALT: {evidence.text_old}")
+    parts.append(f"NEU: {evidence.text_new}")
+
+    if context_after:
+        parts.append(f"Kontext danach: {context_after}")
+
+    parts.append("")
+    parts.append("BEWEISE:")
+    for item in evidence.items:
+        parts.append(f"- [{item.source}] {item.signal}: {item.details}")
+
+    parts.append("")
+    parts.append("Bewertung:")
+
+    return "\n".join(parts)
+#+END_SRC
+
+Akzeptanz: Prompts sind klar strukturiert.
+
+* PHASE8 API und CLI
+  :PROPERTIES:
+  :CUSTOM_ID: phase8
+  :END:
+
+** TASK api/routes.py
+   :PROPERTIES:
+   :EFFORT: medium
+   :DEPENDENCIES: PHASE7
+   :END:
+
+#+BEGIN_SRC python
+from fastapi import FastAPI, UploadFile, File, HTTPException
+from pydantic import BaseModel
+
+app = FastAPI(title="Contract Guardian API")
+
+class AnalyzeRequest(BaseModel):
+    text_old: str | None = None
+    text_new: str | None = None
+    file_old_id: str | None = None
+    file_new_id: str | None = None
+
+class AnalyzeResponse(BaseModel):
+    analysis_id: str
+    result: AnalysisResult
+
+@app.post("/upload")
+async def upload_document(file: UploadFile = File(...)) -> dict:
+    """Laedt Dokument hoch und gibt ID zurueck."""
+    ...
+
+@app.post("/analyze")
+async def analyze(request: AnalyzeRequest) -> AnalyzeResponse:
+    """Analysiert zwei Dokumente."""
+    ...
+
+@app.get("/analysis/{analysis_id}")
+async def get_analysis(analysis_id: str) -> AnalysisResult:
+    """Ruft gespeicherte Analyse ab."""
+    ...
+
+@app.post("/query")
+async def query_document(
+    query: str,
+    document_id: str,
+) -> AnalysisResult:
+    """Prueft Query gegen ein Dokument."""
+    ...
+#+END_SRC
+
+Akzeptanz: API laeuft, Endpoints funktionieren.
+
+** TASK cli/main.py
+   :PROPERTIES:
+   :EFFORT: medium
+   :DEPENDENCIES: PHASE7
+   :END:
+
+#+BEGIN_SRC python
+import typer
+from pathlib import Path
+
+app = typer.Typer(help="Contract Guardian CLI")
+
+@app.command()
+def analyze(
+    old: Path = typer.Argument(..., help="Pfad zum alten Dokument"),
+    new: Path = typer.Argument(..., help="Pfad zum neuen Dokument"),
+    output: Path = typer.Option(None, "--output", "-o", help="Output JSON"),
+    verbose: bool = typer.Option(False, "--verbose", "-v"),
+):
+    """Vergleicht zwei Dokumente und findet Aenderungen."""
+    ...
+
+@app.command()
+def query(
+    query_text: str = typer.Argument(..., help="Query-Text"),
+    document: Path = typer.Argument(..., help="Dokument-Pfad"),
+):
+    """Prueft ob Query im Dokument enthalten ist."""
+    ...
+
+@app.command()
+def ingest(
+    document: Path = typer.Argument(..., help="Dokument-Pfad"),
+):
+    """Indexiert ein Dokument fuer spaetere Analyse."""
+    ...
+
+if __name__ == "__main__":
+    app()
+#+END_SRC
+
+Akzeptanz: CLI funktioniert, Help ist klar.
+
+* PHASE9 Testing
+  :PROPERTIES:
+  :CUSTOM_ID: phase9
+  :END:
+
+** TASK tests/unit/ - Unit Tests
+   :PROPERTIES:
+   :EFFORT: medium
+   :DEPENDENCIES: alle Phasen
+   :END:
+
+Unit Tests fuer alle Module mit Mocks fuer ML-Modelle.
+
+- test_models.py (Pydantic Validation, Serialisierung)
+- test_hasher.py (Deterministic Hashing fuer Woerter + Saetze)
+- test_differ.py (LCS, Word Diff, Hash-based Change Detection)
+- test_repository.py (Save/Load Round-Trip)
+- test_vector_store.py (Satz- und Wort-Vektoren)
+- test_prompts.py (Prompt Building)
+
+Akzeptanz: 100% Coverage, alle Tests gruen, mypy --strict passt.
+
+** TASK tests/integration/test_paws_x.py
+   :PROPERTIES:
+   :EFFORT: medium
+   :DEPENDENCIES: PHASE6
+   :END:
+
+PAWS-X: Paraphrase Adversaries from Word Scrambling (Deutsch).
+Testet ob Paraphrasen korrekt als SEMANTIC erkannt werden.
+
+#+BEGIN_SRC python
+@pytest.fixture
+def paws_x_data():
+    """Laedt PAWS-X Deutsch Testdaten."""
+    # Format: (sent1, sent2, label) wobei label: 0=different, 1=paraphrase
+    ...
+
+def test_paraphrase_detection(engine, paws_x_data):
+    """Paraphrasen sollten nicht als CRITICAL gemeldet werden."""
+    for sent1, sent2, label in paws_x_data:
+        if label == 1:  # Paraphrase
+            result = engine.analyze(sent1, sent2)
+            assert result.change_type != ChangeType.CRITICAL
+            assert result.change_type in [ChangeType.TRIVIAL, ChangeType.SEMANTIC]
+#+END_SRC
+
+Akzeptanz: >90% der Paraphrasen werden als SEMANTIC/TRIVIAL erkannt.
+
+** TASK tests/integration/test_xnli.py
+   :PROPERTIES:
+   :EFFORT: medium
+   :DEPENDENCIES: PHASE6
+   :END:
+
+XNLI: Cross-lingual NLI (Deutsch).
+Testet ob Contradictions korrekt erkannt werden.
+
+#+BEGIN_SRC python
+@pytest.fixture
+def xnli_data():
+    """Laedt XNLI Deutsch Testdaten."""
+    # Format: (premise, hypothesis, label) wobei label: entailment, neutral, contradiction
+    ...
+
+def test_contradiction_detection(engine, xnli_data):
+    """Contradictions sollten als CRITICAL gemeldet werden."""
+    contradictions = [(p, h) for p, h, l in xnli_data if l == "contradiction"]
+
+    for premise, hypothesis in contradictions[:100]:  # Sample
+        result = engine.analyze(premise, hypothesis)
+        # NLI sollte Contradiction erkennen
+        assert any(
+            item.signal == "contradiction"
+            for item in result.evidence.items
+            if item.source == "nli"
+        )
+#+END_SRC
+
+Akzeptanz: >85% der Contradictions werden erkannt.
+
+* PHASE10 Vorbereitung fuer NetworkX (spaeter)
+  :PROPERTIES:
+  :CUSTOM_ID: phase10
+  :END:
+
+** NOTE Datenstrukturen fuer Graph-Checks
+
+Die folgenden Daten werden bereits in PHASE1-6 gesammelt und in der DB gespeichert:
+
+1. **Entities** (GLiNER): Person, Organization, Location, Date, Money...
+   -> Knoten im Graph
+
+2. **Dependency Relations** (SpaCy): nsubj, dobj, iobj, pobj...
+   -> Kanten im Graph (wer macht was mit wem)
+
+3. **Koreferenz** (spaeter): Pronomen -> Entity Mapping
+   -> Zusaetzliche Kanten
+
+4. **Cross-Sentence References**: "wie in Paragraph 3 beschrieben"
+   -> Kanten zwischen Saetzen
+
+In PHASE10 (spaeter) wird NetworkX genutzt fuer:
+- Ghost Entity Detection (referenzierte aber nicht definierte Entities)
+- Konsistenz-Pruefung (widerspruechliche Aussagen ueber gleiche Entity)
+- Abhaengigkeits-Analyse (wenn A aendert, was ist von A abhaengig?)
+
+* APPENDIX Abhaengigkeits-Graph
+  :PROPERTIES:
+  :CUSTOM_ID: dependencies
+  :END:
+
+#+BEGIN_SRC text
+PHASE0 (Setup)
+    |
+    v
+PHASE1 (Models)
+    |
+    +---> PHASE2 (Storage)
+    |         |
+    +---> PHASE3 (Ingest)
+    |         |
+    v         v
+PHASE4 (Embeddings) <----+
+    |                    |
+    v                    |
+PHASE5 (Diff) -----------+
+    |
+    v
+PHASE6 (Evidence)
+    |
+    v
+PHASE7 (Verdict)
+    |
+    +---> PHASE8 (API/CLI)
+    |
+    v
+PHASE9 (Testing)
+    |
+    v
+PHASE10 (NetworkX - spaeter)
+#+END_SRC
